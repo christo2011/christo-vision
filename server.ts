@@ -5,6 +5,7 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import { handleFallbackApi } from './server/fallbackEngine.js';
 
 dotenv.config();
 
@@ -17,59 +18,93 @@ const PY_PORT = Number(process.env.PYTHON_API_PORT || 8001);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 let pythonProc: ChildProcess | null = null;
+let pythonAvailable = false;
+let pythonDisabled = false;
 let shuttingDown = false;
 
 function startPythonBackend(): void {
-  if (shuttingDown) return;
-  pythonProc = spawn(
-    'python3',
-    ['-m', 'backend.christo_engine.http_server', '--host', PY_HOST, '--port', String(PY_PORT)],
-    {
-      cwd: __dirname,
-      env: { ...process.env, PYTHONUNBUFFERED: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }
-  );
+  if (shuttingDown || pythonDisabled) return;
 
-  pythonProc.stdout?.on('data', (chunk) => {
+  // Verify python script exists before attempting to spawn
+  const scriptDir = path.join(__dirname, 'backend', 'christo_engine', 'http_server.py');
+  if (!fs.existsSync(scriptDir)) {
+    pythonDisabled = true;
+    pythonAvailable = false;
+    console.log('Python backend module not found; using built-in Node.js analysis engine.');
+    return;
+  }
+
+  let proc: ChildProcess;
+  try {
+    proc = spawn(
+      'python3',
+      ['-m', 'backend.christo_engine.http_server', '--host', PY_HOST, '--port', String(PY_PORT)],
+      {
+        cwd: __dirname,
+        env: { ...process.env, PYTHONUNBUFFERED: '1' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+  } catch (err) {
+    pythonDisabled = true;
+    pythonAvailable = false;
+    console.warn(`python3 unavailable (${err instanceof Error ? err.message : String(err)}); using built-in Node.js analysis engine.`);
+    return;
+  }
+
+  pythonProc = proc;
+
+  // CRITICAL: Handle spawn errors (e.g., ENOENT in Node-only Cloud Run containers) so process never exits(1)
+  proc.on('error', (err: NodeJS.ErrnoException) => {
+    pythonProc = null;
+    pythonAvailable = false;
+    if (err.code === 'ENOENT') {
+      pythonDisabled = true;
+      console.log('python3 is not installed in this container; serving all /api/* routes via built-in Node.js analysis engine.');
+    } else {
+      console.warn(`Python backend spawn error (${err.message}); falling back to built-in Node.js analysis engine.`);
+    }
+  });
+
+  proc.stdout?.on('data', (chunk) => {
     process.stdout.write(`[py] ${chunk.toString()}`);
   });
-  pythonProc.stderr?.on('data', (chunk) => {
+  proc.stderr?.on('data', (chunk) => {
     process.stderr.write(`[py-err] ${chunk.toString()}`);
   });
-  pythonProc.on('exit', (code) => {
-    if (!shuttingDown) {
-      console.error(`Python backend exited with code ${code}; restarting in 2s...`);
-      setTimeout(startPythonBackend, 2000);
+  proc.on('exit', (code) => {
+    pythonAvailable = false;
+    pythonProc = null;
+    if (!shuttingDown && !pythonDisabled) {
+      console.error(`Python backend exited with code ${code}; restarting in 3s (Node.js fallback active meanwhile)...`);
+      setTimeout(startPythonBackend, 3000);
     }
   });
 }
 
-function waitForPython(maxWaitMs = 10000): Promise<boolean> {
+function waitForPython(maxWaitMs = 4000): Promise<boolean> {
+  if (pythonDisabled) return Promise.resolve(false);
   const started = Date.now();
   return new Promise((resolve) => {
     const ping = () => {
+      if (pythonDisabled) return resolve(false);
       const req = http.request(
-        { hostname: PY_HOST, port: PY_PORT, path: '/api/health', method: 'GET', timeout: 1000 },
+        { hostname: PY_HOST, port: PY_PORT, path: '/api/health', method: 'GET', timeout: 800 },
         (res) => {
           res.resume();
-          resolve(res.statusCode === 200);
+          const ok = res.statusCode === 200;
+          if (ok) pythonAvailable = true;
+          resolve(ok);
         }
       );
       req.on('error', () => {
-        if (Date.now() - started >= maxWaitMs) {
-          resolve(false);
-        } else {
-          setTimeout(ping, 250);
-        }
+        if (pythonDisabled || Date.now() - started >= maxWaitMs) resolve(false);
+        else setTimeout(ping, 250);
       });
       req.on('timeout', () => {
         req.destroy();
-        if (Date.now() - started >= maxWaitMs) {
-          resolve(false);
-        } else {
-          setTimeout(ping, 250);
-        }
+        if (pythonDisabled || Date.now() - started >= maxWaitMs) resolve(false);
+        else setTimeout(ping, 250);
       });
       req.end();
     };
@@ -92,7 +127,7 @@ function proxyToPython(req: Request, res: Response): void {
       path: req.originalUrl,
       method: req.method,
       headers,
-      timeout: 30000,
+      timeout: 25000,
     },
     (upRes) => {
       res.status(upRes.statusCode || 502);
@@ -114,11 +149,9 @@ function proxyToPython(req: Request, res: Response): void {
   });
 
   upstream.on('error', () => {
+    pythonAvailable = false;
     if (!res.headersSent) {
-      res.status(502).json({
-        ok: false,
-        error: 'Python analysis backend is temporarily unavailable. Please retry in a moment.',
-      });
+      void handleFallbackApi(req, res);
     }
   });
 
@@ -126,21 +159,17 @@ function proxyToPython(req: Request, res: Response): void {
 }
 
 async function boot(): Promise<void> {
-  startPythonBackend();
-  const ready = await waitForPython(10000);
-  if (ready) {
-    console.log(`Python analysis engine ready on http://${PY_HOST}:${PY_PORT}`);
-  } else {
-    console.warn('Python analysis engine did not respond yet; proxy will keep retrying.');
-  }
-
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  // Proxy all /api/* routes directly to the real Python analysis backend
+  // Use Python backend when running & healthy; otherwise serve identically via Node.js fallback engine
   app.all('/api/*', (req: Request, res: Response) => {
-    proxyToPython(req, res);
+    if (pythonAvailable && !pythonDisabled) {
+      proxyToPython(req, res);
+    } else {
+      void handleFallbackApi(req, res);
+    }
   });
 
   if (IS_PROD) {
@@ -160,8 +189,18 @@ async function boot(): Promise<void> {
     app.use(vite.middlewares);
   }
 
+  // Bind port immediately so Cloud Run readiness probe succeeds fast
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`CHRISTO ANALYSE running on http://0.0.0.0:${PORT}`);
+    console.log(`CHRISTO ANALYSE listening on http://0.0.0.0:${PORT}`);
+    // Start optional Python engine asynchronously without blocking server readiness
+    startPythonBackend();
+    void waitForPython(4000).then((ready) => {
+      if (ready) {
+        console.log(`Python analysis engine active on http://${PY_HOST}:${PY_PORT}`);
+      } else {
+        console.log('Serving /api/* routes via built-in Node.js analysis engine.');
+      }
+    });
   });
 
   const cleanup = () => {
