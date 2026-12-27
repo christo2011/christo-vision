@@ -1,0 +1,6 @@
+{
+  "name": "CHRISTO ANALYSE",
+  "description": "₹0-first Indian index trading analysis terminal for NIFTY 50 and SENSEX powered by a Python analysis backend with historical data, risk management, backtesting, and optional Telegram alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
